@@ -282,6 +282,16 @@ float4 TFetch(uint slot, float3 coord, bool denorm, bool vertexStage, float bias
     return r;
 }
 
+// The lean 2D path (REGPU_LEAN_FETCH) folds as TFetchRaw does (bits set in renderer.cpp, REGPU_NO_TEXTURE_MIRROR).
+// The Xenos clamp modes that mirror (fetch dword 0 bits 10-15): 1 mirrored repeat folds every other
+// tile back; 3, 5 and 7 mirror once about 0 and then clamp (the sampler or the axis clamp does that).
+float2 Mirror(float2 uv, uint info)
+{
+    if ((info >> 28) & 1u) uv.x = ((info >> 30) & 1u) ? abs(uv.x) : 1.0 - abs(frac(uv.x * 0.5) * 2.0 - 1.0);
+    if ((info >> 29) & 1u) uv.y = ((info >> 31) & 1u) ? abs(uv.y) : 1.0 - abs(frac(uv.y * 0.5) * 2.0 - 1.0);
+    return uv;
+}
+
 float4 TFetchRaw(uint slot, float3 coord, bool denorm, bool vertexStage, float bias, float2 texel)
 {
     uint index = asuint(tbias[slot].y);
@@ -1254,6 +1264,7 @@ float4 TFetch2D(uint slot, float3 coord, bool denorm, float bias, float2 texel)
     const float2 texelSize = float2(max(tinfo[slot].yz & 0xFFFFu, uint2(1, 1)));
     if (denorm) uv = (uv + texel) / texelSize;
     else uv += texel / texelSize;
+    uv = Mirror(uv, info);
     if (((info >> 16) & 1u) && any(uv < 0.0 || uv > 1.0))
         return ((info >> 17) & 1u) ? float4(1, 1, 1, 1) : float4(0, 0, 0, 0);
     if ((info >> 18) & 1u) uv.x = clamp(uv.x, 0.5 / texelSize.x, 1.0 - 0.5 / texelSize.x);
@@ -1313,10 +1324,17 @@ bool TranslateVertexFetchLayout(const Shader& shader, TranslatedShader& out)
     Emitter e{ shader, shader.pixel, {}, {}, result };
     e.layoutOnly = true;
     // The same walk as EmitProgram: control flow in order, each exec once, up to the end. (A program
-    // with subroutines runs code after the end: translated in full instead.)
+    // that runs code after the end, subroutines or blocks it jumps to: translated in full instead.)
+    size_t end = shader.cf.size();
+    for (size_t i = 0; i < shader.cf.size() && end == shader.cf.size(); i++)
+        if (shader.cf[i].IsEnd())
+            end = i;
     for (const Cf& cf : shader.cf)
-        if (cf.op() == CfOp::CondCall)
+    {
+        const CfOp op = cf.op();
+        if (op == CfOp::CondCall || ((op == CfOp::CondJmp || op == CfOp::LoopStart || op == CfOp::LoopEnd) && (cf.lo & 0x1FFF) > end))
             return false;
+    }
     for (const Cf& cf : shader.cf)
     {
         if (cf.IsExec())
@@ -1554,7 +1572,7 @@ TranslatedShader TranslateShader(const Shader& shader)
             decl += "    float4 r" + std::to_string(n) + (n < 16 ? " = input.o[" + std::to_string(n) + "];\n" : " = 0;\n");
         for (uint32_t n : regs)
             if (n < 16)
-                inputs += "    if (pinfo.y == " + std::to_string(n) + "u) r" + std::to_string(n) + " = float4(input.pos.xy * pinfo2.yz, input.pcoord);\n";
+                inputs += "    if (pinfo.y == " + std::to_string(n) + "u) r" + std::to_string(n) + " = float4(((pinfo.z & 65536u) ? floor(input.pos.xy) : input.pos.xy) * pinfo2.yz, input.pcoord);\n";
         h += decl +
              "    float4 oC[4]; [unroll] for (int k = 0; k < 4; k++) oC[k] = 0;\n"
              "    float ps = 0, regLod = 0; bool p = false; int a0 = 0, aL = 0;\n" + inputs;
@@ -1574,6 +1592,8 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    if (pinfo.z & 32u) oC[0].a = round(saturate(oC[0].a) * 3.0) / 3.0; // 2-bit alpha surface (k_2_10_10_10_FLOAT)\n"
              "    if (pinfo2.w > 0.0) oC[0].rgb = clamp(oC[0].rgb, 0.0, pinfo2.w); // 7e3 target range\n"
              "    else if (pinfo2.w < 0.0) oC[0] = saturate(oC[0]); // fixed-point target\n"
+             "    if (pinfo.z & 0x20000u) oC[0].rgb *= oC[0].a; // min / max blend, SRC_ALPHA source factor (renderer.cpp), colour first\n"
+             "    if (pinfo.z & 0x40000u) oC[0].a *= oC[0].a;\n"
              + std::string(e.exportsDepth ? "    PSOut o; o.c = oC[0]; o.d = saturate(oD.x); return o;\n}\n" : "    return oC[0];\n}\n");
     }
     // The colour exports as separate variables, not an array (from the FM4 port): fxc declares a local
