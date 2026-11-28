@@ -318,6 +318,7 @@ float PassScale()
 float ScaleY() { return float(OutputHeight()) / float(kHeight) * g_sceneScale * PassScale(); }
 float ScaleWide() { return float(OutputWidth()) / float(kWidth) * g_sceneScale * PassScale(); }
 bool WidePass() { return (gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF) == kWidth; }
+bool KeepResolveWide() { static LiveSwitch keep("REGPU_WIDE_KEEP_RESOLVE"); return keep; } // (see DrawImpl's vwide)
 float ScaleX() { return WidePass() ? ScaleWide() : ScaleY(); }
 LONG HostX(LONG v) { return LONG(std::lround(double(v) * ScaleX())); }
 LONG HostY(LONG v) { return LONG(std::lround(double(v) * ScaleY())); }
@@ -4435,8 +4436,8 @@ std::string MotionVariant(const std::string& hlsl, bool pixel)
         return true;
     };
     if (!replace("    float4 vwide;\n};", "    float4 vwide;\n    float4 vjitter;\n};\ncbuffer VSPrevious : register(b2)\n{\n    float4 vcPrev[256];\n};") ||
-        !replace("    float2 pcoord : TEXCOORD16; // point sprite coordinate\n",
-            "    float2 pcoord : TEXCOORD16; // point sprite coordinate\n    float4 mcur : TEXCOORD17;\n    float4 mprev : TEXCOORD18;\n"))
+        !replace("    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)\n",
+            "    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)\n    float4 mcur : TEXCOORD17;\n    float4 mprev : TEXCOORD18;\n"))
         return {};
     if (pixel)
     {
@@ -11277,6 +11278,9 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         }
         if (!clamp && !oldClamp)
             ti[0] |= (clampX ? 1u << 18 : 0u) | (clampY ? 1u << 19 : 0u);
+        // An image resolved from a wide pass this frame: lookups follow the draw's squeeze (hlsl.cpp gWideSqueeze).
+        if (g_drawSamplesResolve && WidePass() && !KeepResolveWide())
+            ti[0] |= 1u << 14;
         // Anisotropy the fetch asks for (dword 3 bits 25-27: 2 = 2x .. 5 = 16x), for the linear wrapping
         // sampler: bits 20-22 pick s4-s7 (hlsl.cpp). Only with REGPU_ANISO_FROM_FETCH (else s0 is 16x).
         if (const uint32_t aniso = (fetch.dwords[3] >> 25) & 7; AnisoFromFetch() && !point && !clamp && aniso >= 2 && aniso <= 5)
@@ -11398,9 +11402,17 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // Bit 16 (bit 6 is the alpha dither). REGPU_OLD_PIXEL_POS=1: the centre (A/B).
     if (static LiveSwitch oldPixelPos("REGPU_OLD_PIXEL_POS"); !oldPixelPos)
         pc->info[2] |= 1u << 16;
-    // HUD and menus sample ordinary textures; full-screen layers sample resolved targets
-    // and must keep spanning the width (squeezing them warped the image outside 16:9).
-    vc->vwide[3] = g_drawSamplesResolve ? 0.0f : 1.0f;
+    // vwide.w: 1 flat draws squeezed into the centred 16:9 area, vertices on or past the side edges kept (hlsl.cpp);
+    // 2: vertices past the side edges are squeezed too, for the draws the game names (Host::wideSqueezeEdges: text
+    // running off the screen); REGPU_WIDE_SQUEEZE_EDGES=1: for every draw (diagnostic). REGPU_NO_WIDE_SQUEEZE_EDGES=1: none.
+    static LiveSwitch squeezeEdges("REGPU_WIDE_SQUEEZE_EDGES"), noSqueezeEdges("REGPU_NO_WIDE_SQUEEZE_EDGES");
+    const auto squeezeAsked = regpu::GetHost().wideSqueezeEdges;
+    const bool edgesIn = squeezeEdges || (!noSqueezeEdges && squeezeAsked && squeezeAsked(C().vsHash, C().psHash));
+    // Draws sampling an image resolved from a wide pass this frame are squeezed too, their lookups in it alike
+    // (tinfo bit 14, hlsl.cpp gWideSqueeze): a menu panel the title draws off-screen and then puts on the screen
+    // landed 4/3 too wide, its dark backing spilling past the panel (PGR4's lobby and options).
+    // REGPU_WIDE_KEEP_RESOLVE=1: such draws keep the full width, unsqueezed (as before).
+    vc->vwide[3] = g_drawSamplesResolve && KeepResolveWide() ? 0.0f : edgesIn ? 2.0f : 1.0f;
 
     Section(5);
     // Viewport. The viewport transform happens in the vertex shader; D3D maps 1:1.
@@ -13097,3 +13109,4 @@ std::string RendererDrawStats()
 }
 
 void regpu::SetGameWidescreen(bool on) { g_gameWidescreen.store(on, std::memory_order_relaxed); }
+float regpu::WideAspect() { return GameAspect(); }

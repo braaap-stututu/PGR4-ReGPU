@@ -165,6 +165,10 @@ void GpuStart()
     h.staticShadersSaved = StaticShadersSaved;
     h.bootScreen = BootScreenCompose;
     h.pipelineSeed = [] { return kPipelineSeed; };
+    // Wide outputs: the menus' text (the two pixel shaders reading the font atlas) runs off the 16:9 screen
+    // ("XBOX LIVE MARKETPLACE" on the main menu): squeezed whole, not stretched across the margin. The other
+    // 2D draws keep their vertices past the edges there (the pre-race frame's bars reach past the screen).
+    h.wideSqueezeEdges = [](uint64_t, uint64_t ps) { return ps == 0x7844a177980e12c7ull || ps == 0x21e0182ccb9bc6ecull; };
     if (getenv("PGR4_BOOTSCREEN_PREVIEW"))
         BootScreenPreview();
     regpu::Start();

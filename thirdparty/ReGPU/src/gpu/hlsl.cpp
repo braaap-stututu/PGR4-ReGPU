@@ -68,8 +68,13 @@ struct VSOut
 {
     float4 pos : SV_Position;
     float4 o[16] : TEXCOORD0;
-    float2 pcoord : TEXCOORD16; // point sprite coordinate
+    float3 pcoord : TEXCOORD16; // point sprite coordinate; z the wide squeeze (below)
 };
+// The squeeze this pixel's vertices got in a wide pass (1 none, 1/wide squeezed: vertex epilogue), interpolated:
+// lookups in an image resolved from a wide pass this frame (tinfo.x bit 14) are squeezed alike, so a flat draw
+// putting such an image back on the screen (a menu panel drawn off-screen first) samples it where its squeezed
+// content lies. Exact for primitives squeezed whole or not at all (panels; full-screen layers, corners kept).
+static float gWideSqueeze = 1.0;
 
 uint Swap(uint v, uint e)
 {
@@ -329,6 +334,7 @@ float4 TFetchRaw(uint slot, float3 coord, bool denorm, bool vertexStage, float b
     // the edge texels' centres; the sampler wraps.
     if ((tinfo[slot].x >> 18) & 1u) uv.x = clamp(uv.x, 0.5 / texelSize.x, 1.0 - 0.5 / texelSize.x);
     if ((tinfo[slot].x >> 19) & 1u) uv.y = clamp(uv.y, 0.5 / texelSize.y, 1.0 - 0.5 / texelSize.y);
+    if ((tinfo[slot].x >> 14) & 1u) uv.x = 0.5 + (uv.x - 0.5) * gWideSqueeze;
     if (tbias[slot].z > 0.0) uv *= tbias[slot].zw; // declared image inside a wider resolved texture (renderer.cpp)
     uint mode = FetchMode(tinfo[slot].x & 3u);
     // Vertex shaders read data tables this way (PGR4's riders: bone matrices, three texels a bone):
@@ -1269,6 +1275,7 @@ float4 TFetch2D(uint slot, float3 coord, bool denorm, float bias, float2 texel)
         return ((info >> 17) & 1u) ? float4(1, 1, 1, 1) : float4(0, 0, 0, 0);
     if ((info >> 18) & 1u) uv.x = clamp(uv.x, 0.5 / texelSize.x, 1.0 - 0.5 / texelSize.x);
     if ((info >> 19) & 1u) uv.y = clamp(uv.y, 0.5 / texelSize.y, 1.0 - 0.5 / texelSize.y);
+    if ((info >> 14) & 1u) uv.x = 0.5 + (uv.x - 0.5) * gWideSqueeze;
     if (tbias[slot].z > 0.0) uv *= tbias[slot].zw;
     // Sampler index: the filter mode (1-3 its own sampler), else the anisotropy (s4-s7), else s0.
     const uint mode = info & 3u, aniso = (info >> 20) & 7u;
@@ -1420,7 +1427,7 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    float4 opts; GuestVS(vindex, opos, o, opts);\n}\n"
              "VSOut main(uint id : SV_VertexID)\n{\n"
              "    VSOut r;\n"
-             "    r.pcoord = 0;\n"
+             "    r.pcoord = float3(0, 0, 1);\n"
              "    uint e;\n"
              "    if (vte.y & 1u)\n    {\n"
              "        // Direct indices (triangle lists and restart-free strips): read the\n"
@@ -1484,7 +1491,7 @@ TranslatedShader TranslateShader(const Shader& shader)
              "            float2 d = opts.x > 0 ? opts.xx : vpoint.xy;\n"
              "            d = clamp(d, vpoint.zz, vpoint.ww);\n"
              "            float2 c = float2(corner & 1u, corner >> 1);\n"
-             "            r.pcoord = c;\n"
+             "            r.pcoord.xy = c;\n"
              "            pointOffset = (c * 2.0 - 1.0) * d * 0.5;\n"
              "        }\n"
              "        else\n"
@@ -1545,7 +1552,13 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    // full-screen layers (backgrounds, fades) still span the width. Screen-space passes\n"
              "    // (no viewport transform: the title's filter and post-processing passes) are left\n"
              "    // alone: squeezing their inner vertices warped the image outside 16:9.\n"
-             "    if (flat && vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u && abs(ndc.x) < 0.999) ndc.x *= vwide.z;\n"
+             "    // vwide.w 2: vertices past the edges are squeezed too (Host::wideSqueezeEdges: text running off the\n"
+             "    // screen, which pinned was stretched across the margin).\n"
+             "    if (flat && vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u && (abs(ndc.x) < 0.999 || vwide.w > 1.5))\n"
+             "    {\n"
+             "        ndc.x *= vwide.z;\n"
+             "        r.pcoord.z = vwide.z;\n"
+             "    }\n"
              "    // Depth kept homogeneous (z * scale + offset * w, as Xenia does), not divided by w and multiplied\n"
              "    // back: the round trip moved geometry on the far plane (FH1's sky dome, z = w) a hair past it,\n"
              "    // where depth clipping dropped it (holes in the sky). vte.x bit 29: the old form (REGPU_OLD_DEPTH_W).\n"
@@ -1562,17 +1575,17 @@ TranslatedShader TranslateShader(const Shader& shader)
         // A shader that writes depth outputs it too (a full-screen copy restoring a scene's depth
         // into another EDRAM view, which later draws depth-test against).
         if (e.exportsDepth)
-            h += "struct PSOut { float4 c : SV_Target0; float d : SV_Depth; };\nPSOut main(VSOut input)\n{\n"
+            h += "struct PSOut { float4 c : SV_Target0; float d : SV_Depth; };\nPSOut main(VSOut input)\n{\n    gWideSqueeze = input.pcoord.z;\n"
                  "    float4 oD = float4(input.pos.z, 0, 0, 0);\n";
         else
-            h += "float4 main(VSOut input) : SV_Target0\n{\n";
+            h += "float4 main(VSOut input) : SV_Target0\n{\n    gWideSqueeze = input.pcoord.z;\n";
         // Interpolators land in r0-r15; the generated parameter in the register pinfo.y names.
         std::string inputs;
         for (uint32_t n : regs)
             decl += "    float4 r" + std::to_string(n) + (n < 16 ? " = input.o[" + std::to_string(n) + "];\n" : " = 0;\n");
         for (uint32_t n : regs)
             if (n < 16)
-                inputs += "    if (pinfo.y == " + std::to_string(n) + "u) r" + std::to_string(n) + " = float4(((pinfo.z & 65536u) ? floor(input.pos.xy) : input.pos.xy) * pinfo2.yz, input.pcoord);\n";
+                inputs += "    if (pinfo.y == " + std::to_string(n) + "u) r" + std::to_string(n) + " = float4(((pinfo.z & 65536u) ? floor(input.pos.xy) : input.pos.xy) * pinfo2.yz, input.pcoord.xy);\n";
         h += decl +
              "    float4 oC[4]; [unroll] for (int k = 0; k < 4; k++) oC[k] = 0;\n"
              "    float ps = 0, regLod = 0; bool p = false; int a0 = 0, aL = 0;\n" + inputs;

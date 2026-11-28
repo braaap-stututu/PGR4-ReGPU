@@ -154,6 +154,11 @@ struct Host
     // on the console hold whatever another view of the same EDRAM left there (a depth surface, say), and
     // here hold the colour surface's previous contents.
     bool (*clearBeforeDraw)(uint64_t vs, uint64_t ps, uint32_t vsTag, uint32_t psTag, float colour[4]) = nullptr;
+    // Optional: on an output wider than 16:9, flat (2D) draws keep 16:9 proportions in a centred 16:9 area,
+    // except vertices on or past the side edges, which stay where they are: full-screen layers and bars
+    // running off the screen still span the width. True: this draw's vertices past the edges are squeezed
+    // with the rest (text running off the screen, which kept there was stretched across the margin).
+    bool (*wideSqueezeEdges)(uint64_t vs, uint64_t ps) = nullptr;
     // Optional: each frame the game finishes (VdSwap), on the renderer's thread.
     void (*onSwap)(uint64_t frame) = nullptr;
     // Optional: the host presents. ReGPU then opens no window and no swap chain, and calls this instead of
@@ -219,6 +224,10 @@ void LogCrashContext();
 // The game draws its 3D view wider than 16:9 itself (a widescreen patch): ReGPU then leaves its
 // field of view alone instead of widening it (Hor+) at wide resolutions.
 void SetGameWidescreen(bool on);
+// The 3D view's aspect at the current output: 16/9 at 16:9 or narrower, wider on a wide output (with
+// REGPU_WIDE_FOV). Give it to the game's camera so its projection and culling cover the wide view, and
+// call SetGameWidescreen(true).
+float WideAspect();
 // Call when the game has stopped drawing (the window is closing): flushes the shader and pipeline caches.
 void SaveCaches();
 // The output (drawing) resolution while the game runs: Config's width and height at start. Taken at
