@@ -135,8 +135,10 @@ void PatchUiStrings(uint8_t* data, uint32_t size)
 }
 
 // The main menu's Quit item: SetNextScreen("Quit") is caught by the script lookup below and closes the game.
+// The Xbox LIVE Marketplace item (id 7) is left out: there is no Marketplace here.
 static const char kMainMenuPatch[] = R"lua(
 local quitId = 9
+local marketplaceId = 7
 -- A second pad signs Player 2 in, and this menu greys out single player with two profiles until one signs out through
 -- the Xbox Guide, which isn't here. Player 2 just sits out.
 local function asOneProfile(f, a, b, c, d, e)
@@ -146,9 +148,28 @@ local function asOneProfile(f, a, b, c, d, e)
     Profile.NumActive = numActive
     return result
 end
+-- Runs the menu's own code with the Marketplace item skipped: not added (nor its help text), never enabled.
+local function withoutMarketplace(f, a, b, c, d, e)
+    local addItem, addItemHelp, setActive = UIButtons.AddItem, UIButtons.AddItemHelp, UIButtons.SetMenuItemActive
+    local skipHelp = false
+    UIButtons.AddItem = function(menu, id, ...)
+        skipHelp = id == marketplaceId
+        if not skipHelp then return addItem(menu, id, ...) end
+    end
+    UIButtons.AddItemHelp = function(...)
+        if skipHelp then skipHelp = false return end
+        return addItemHelp(...)
+    end
+    UIButtons.SetMenuItemActive = function(menu, id, ...)
+        if id ~= marketplaceId then return setActive(menu, id, ...) end
+    end
+    local result = f(a, b, c, d, e)
+    UIButtons.AddItem, UIButtons.AddItemHelp, UIButtons.SetMenuItemActive = addItem, addItemHelp, setActive
+    return result
+end
 local init = Init
 function Init()
-    init()
+    withoutMarketplace(init)
     UIButtons.AddItem(GUI.menu_ID, quitId, UIText.IDS_EXIT_DEMO, false)
     UIButtons.AddItemHelp(GUI.menu_ID, UIText.IDS_EXIT_DEMO_HELP)
     GUI.sticker_types[quitId] = UIEnums.Stickers.OPTIONS
@@ -165,7 +186,7 @@ function MessageUpdate(msg, a, b, c, d)
 end
 local frameUpdate = FrameUpdate
 function FrameUpdate(a, b, c, d)
-    return asOneProfile(frameUpdate, a, b, c, d)
+    return withoutMarketplace(asOneProfile, frameUpdate, a, b, c, d)
 end
 )lua";
 
