@@ -349,11 +349,12 @@ GUEST_EXPORT(XNotifyGetNext)
 
 namespace
 {
-void FinishUi(PPCContext& ctx, uint32_t overlapped, uint32_t result = X_ERROR_SUCCESS)
+// length: the overlapped's InternalHigh, what XGetOverlappedResult returns (XamEnumerate: the items returned).
+void FinishUi(PPCContext& ctx, uint32_t overlapped, uint32_t result = X_ERROR_SUCCESS, uint32_t length = 0)
 {
     if (overlapped)
     {
-        CompleteOverlapped(overlapped, result);
+        CompleteOverlapped(overlapped, result, 0, length);
         Return(ctx, X_ERROR_IO_PENDING);
     }
     else
@@ -1187,7 +1188,9 @@ GUEST_EXPORT(XamEnumerate)
         }
     }
     StoreIfNonNull(ctx.r7.u32, count);
-    FinishUi(ctx, ctx.r8.u32, count ? X_ERROR_SUCCESS : X_ERROR_NO_MORE_FILES);
+    // Asynchronous enumerations read the count from the overlapped: PGR4's saved replays and photos (PGR On Demand)
+    // are listed that way, and with 0 there the game found none.
+    FinishUi(ctx, ctx.r8.u32, count ? X_ERROR_SUCCESS : X_ERROR_NO_MORE_FILES, count);
 }
 
 // Tasks ----------------------------------------------------------------------------
