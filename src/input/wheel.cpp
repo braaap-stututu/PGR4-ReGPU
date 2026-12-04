@@ -13,8 +13,9 @@
 // and the rotation the wheel is set to (steering is scaled to the 360 wheel's 270 degrees from it).
 // Environment only:
 //   PGR4_WHEEL_GAS=p0, PGR4_WHEEL_BRAKE=p1  the pedal axes: w (the wheel) or p (the pedals) and the
-//                             axis number. By default the pedals' first two axes, or the wheel's
-//                             axes after steering when the pedals plug into the wheel.
+//                             axis number. By default a known wheel's or pedal set's (input/wheel_devices.h),
+//                             else the pedals' first two resting axes, or the wheel's after steering when the
+//                             pedals plug into the wheel.
 //   PGR4_NO_WHEEL=1            SDL not started at all
 // The log names every device, axis and button as they are first moved, to map a new wheel.
 #include "input/wheel.h"
@@ -27,6 +28,7 @@
 #include <atomic>
 #include <fstream>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +41,7 @@
 #include "log.h"
 #include "settings.h"
 #include "kernel/runtime.h"
+#include "input/wheel_devices.h"
 
 namespace
 {
@@ -81,6 +84,10 @@ struct Device
     std::vector<int16_t> rest, logged; // each axis at rest (from SDL) and as last logged
     std::vector<bool> down, restKnown; // restKnown: the axis has reported a value, so rest is real
     uint64_t opened = 0;
+    // A known wheel or a pedal set, shifter or handbrake (input/wheel_devices.h), by USB id or else by name.
+    const wheel_devices::WheelModel* model = nullptr;
+    const wheel_devices::AuxModel* aux = nullptr;
+    wheel_devices::Role role = wheel_devices::Role::Unknown;
 };
 
 // SDL reports every axis as 0 until the device's first report arrives (a G29's released pedals
@@ -114,7 +121,7 @@ struct Driver
 {
     std::mutex mutex; // everything below and every SDL call
     std::vector<Device> devices;
-    int wheel = -1, pedals = -1; // into devices
+    int wheel = -1, pedals = -1, shifter = -1, handbrake = -1; // into devices
     SDL_Haptic* haptic = nullptr;
     uint32_t features = 0;
     WheelInput input;
@@ -125,6 +132,7 @@ struct Driver
     int fx[wheel::kMaxBlocks];
     SDL_HapticEffect sent[wheel::kMaxBlocks];
     bool running[wheel::kMaxBlocks] = {};
+    steady_clock::time_point started[wheel::kMaxBlocks]; // when each was last started (KeepPlaying)
     float steering = 0;              // the eased steering force, -1 to 1
     steady_clock::time_point updated; // the game's last steering force
     float fade = 0;
@@ -135,6 +143,7 @@ struct Driver
     int rumbleFx[2] = { -1, -1 };
     SDL_HapticEffect rumbleSent[2];
     bool rumbleRunning[2] = {};
+    steady_clock::time_point rumbleStarted[2];
     steady_clock::time_point stoppedDriving; // when it last went off
 
     // From the settings when the thread starts.
@@ -142,6 +151,46 @@ struct Driver
 };
 Driver g_wheel;
 std::atomic<bool> g_started{ false }, g_present{ false }, g_ff{ false };
+
+// What the game's threads hand the wheel thread and read back from it, behind a lock of its own that is only held
+// for a copy. The game never waits on g_wheel.mutex, which the wheel thread holds through its calls to the wheel: a
+// DirectInput call that stalls in the driver then costs force feedback for a moment, not a frozen game (the game's
+// input reads and the physics step used to wait on it, and froze with it).
+struct Inbox
+{
+    std::mutex mutex;
+    wheel::State game;
+    steady_clock::time_point updated, rumbled, stoppedDriving;
+    float rumbleLow = 0, rumbleHigh = 0;
+    bool driving = true;
+    WheelInput input; // the other way: the wheel thread's latest reading
+};
+Inbox g_inbox;
+
+// The wheel thread, at the start of each pass: the game's latest into the driver.
+void TakeInbox(Driver& d)
+{
+    std::lock_guard lock(g_inbox.mutex);
+    d.game = g_inbox.game;
+    d.updated = g_inbox.updated, d.rumbled = g_inbox.rumbled;
+    d.stoppedDriving = g_inbox.stoppedDriving;
+    d.rumbleLow = g_inbox.rumbleLow, d.rumbleHigh = g_inbox.rumbleHigh;
+    d.driving = g_inbox.driving;
+}
+
+// The first pass over the devices already plugged in, which WheelStart waits for: the game asks once, at start,
+// whether player 1 has a wheel (XamInputGetCapabilities) and treats it as a pad for good if the answer is no.
+std::mutex g_firstPassMutex;
+std::condition_variable g_firstPassDone;
+bool g_firstPass = false;
+void FirstPassDone()
+{
+    {
+        std::lock_guard lock(g_firstPassMutex);
+        g_firstPass = true;
+    }
+    g_firstPassDone.notify_all();
+}
 
 Axis ParseAxis(const char* env)
 {
@@ -153,7 +202,7 @@ Axis ParseAxis(const char* env)
 
 const Device* Of(Driver& d, char which)
 {
-    const int i = which == 'w' ? d.wheel : d.pedals;
+    const int i = which == 'w' ? d.wheel : which == 'p' ? d.pedals : which == 's' ? d.shifter : which == 'h' ? d.handbrake : -1;
     return i >= 0 ? &d.devices[i] : nullptr;
 }
 
@@ -180,19 +229,22 @@ void PedalAxes(Driver& d, Axis& gas, Axis& brake)
         for (int i = which == 'w' ? 1 : 0; i < dev->axes; i++)
             if (std::abs(dev->rest[i]) > 30000)
                 resting.push_back(i);
-    // Wheels whose pedals are known: vendor, product, gas axis, brake axis (on the wheel).
-    static const struct { uint16_t vid, pid; int gas, brake; } known[] = {
-        { 0x044F, 0xB696, 5, 1 }, // Thrustmaster T598 in PC mode ("Advanced Mode Racer")
-    };
-    if (which == 'w')
-        for (const auto& k : known)
-            if (d.devices[d.wheel].vid == k.vid && d.devices[d.wheel].pid == k.pid)
-            {
-                if (gas.index < 0)
-                    gas = { 'w', k.gas };
-                if (brake.index < 0)
-                    brake = { 'w', k.brake };
-            }
+    // Known pedals: on the wheel (a T598 in PC mode, "Advanced Mode Racer"; Logitech and Thrustmaster wheels) or a
+    // pedal set of their own (input/wheel_devices.h).
+    int knownGas = -1, knownBrake = -1;
+    if (const Device* dev = Of(d, which))
+    {
+        if (which == 'w' && dev->vid == 0x044F && dev->pid == 0xB696)
+            knownGas = 5, knownBrake = 1;
+        else if (which == 'w' && dev->model)
+            knownGas = dev->model->throttle, knownBrake = dev->model->brake;
+        else if (which == 'p' && dev->aux && dev->aux->axes == dev->axes)
+            knownGas = dev->aux->throttle, knownBrake = dev->aux->brake;
+    }
+    if (gas.index < 0 && knownGas >= 0)
+        gas = { which, knownGas };
+    if (brake.index < 0 && knownBrake >= 0)
+        brake = { which, knownBrake };
     if (gas.index < 0)
         gas = { which, resting.size() > 0 ? resting[0] : 1 };
     if (brake.index < 0)
@@ -402,9 +454,20 @@ void ReadInput(Driver& d)
         static const Button generic[] = { { 0, XINPUT_GAMEPAD_A }, { 1, XINPUT_GAMEPAD_B }, { 2, XINPUT_GAMEPAD_X },
             { 3, XINPUT_GAMEPAD_Y }, { 4, XINPUT_GAMEPAD_RIGHT_SHOULDER }, { 5, XINPUT_GAMEPAD_LEFT_SHOULDER },
             { 6, XINPUT_GAMEPAD_BACK }, { 7, XINPUT_GAMEPAD_START } };
+        // Known Logitech and Thrustmaster wheels: their own (input/wheel_devices.h).
+        Button known[10];
+        if (const wheel_devices::WheelModel* m = w.model)
+        {
+            const wheel_devices::Buttons& k = m->buttons;
+            const Button list[10] = { { k.a, XINPUT_GAMEPAD_A }, { k.b, XINPUT_GAMEPAD_B }, { k.x, XINPUT_GAMEPAD_X },
+                { k.y, XINPUT_GAMEPAD_Y }, { k.lb, XINPUT_GAMEPAD_LEFT_SHOULDER }, { k.rb, XINPUT_GAMEPAD_RIGHT_SHOULDER },
+                { k.back, XINPUT_GAMEPAD_BACK }, { k.start, XINPUT_GAMEPAD_START }, { k.ls, XINPUT_GAMEPAD_LEFT_THUMB },
+                { k.rs, XINPUT_GAMEPAD_RIGHT_THUMB } };
+            std::copy(std::begin(list), std::end(list), known);
+        }
         const bool isT598 = w.vid == 0x044F && w.pid == 0xB696;
-        for (const Button& b : isT598 ? std::span<const Button>(t598) : std::span<const Button>(generic))
-            if (b.sdl < w.buttons && SDL_GetJoystickButton(w.joystick, b.sdl))
+        for (const Button& b : w.model ? std::span<const Button>(known) : isT598 ? std::span<const Button>(t598) : std::span<const Button>(generic))
+            if (b.sdl >= 0 && b.sdl < w.buttons && SDL_GetJoystickButton(w.joystick, b.sdl))
                 in.buttons |= b.pad;
         if (w.hats)
         {
@@ -454,6 +517,9 @@ void CloseHaptic(Driver& d)
     d.features = 0;
     std::fill(std::begin(d.fx), std::end(d.fx), -1);
     std::fill(std::begin(d.running), std::end(d.running), false);
+    // The rumble's effects belonged to the closed device too.
+    std::fill(std::begin(d.rumbleFx), std::end(d.rumbleFx), -1);
+    std::fill(std::begin(d.rumbleRunning), std::end(d.rumbleRunning), false);
     g_ff = false;
 }
 
@@ -502,8 +568,11 @@ void Added(Driver& d, SDL_JoystickID id)
     const bool wheelType = type == SDL_JOYSTICK_TYPE_WHEEL, pedalType = type == SDL_JOYSTICK_TYPE_THROTTLE;
     char guid[64] = {};
     SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid, sizeof(guid));
+    // Known pedals, shifters and handbrakes by USB id, else by name (input/wheel_devices.h).
+    const wheel_devices::AuxModel* aux = wheel_devices::FindAux(vid, pid);
+    const wheel_devices::Role role = aux ? aux->role : wheel_devices::RoleByName(name ? name : "");
     // A device the bindings name opens whatever it is (a shifter, a handbrake, a button box).
-    if (!wheelType && !pedalType && !WheelVendor(vid) && !Bound(guid))
+    if (!wheelType && !pedalType && !WheelVendor(vid) && !Bound(guid) && role == wheel_devices::Role::Unknown)
         return;
     Device dev;
     if (!(dev.joystick = SDL_OpenJoystick(id)))
@@ -515,6 +584,9 @@ void Added(Driver& d, SDL_JoystickID id)
     dev.axes = SDL_GetNumJoystickAxes(dev.joystick);
     dev.buttons = SDL_GetNumJoystickButtons(dev.joystick);
     dev.hats = SDL_GetNumJoystickHats(dev.joystick);
+    dev.aux = aux;
+    dev.role = role;
+    dev.model = role == wheel_devices::Role::Unknown ? wheel_devices::FindWheel(vid, pid, dev.axes) : nullptr;
     dev.rest.assign(std::max(dev.axes, 0), 0);
     for (int i = 0; i < dev.axes; i++)
         if (!SDL_GetJoystickAxisInitialState(dev.joystick, i, &dev.rest[i]))
@@ -527,18 +599,39 @@ void Added(Driver& d, SDL_JoystickID id)
     std::string rests;
     for (int16_t r : dev.rest)
         rests += " " + std::to_string(r);
-    Log("wheel: found %s (%04X:%04X, type %d): %d axes (at rest:%s), %d buttons, %d hats%s", dev.name.c_str(), vid, pid, int(type),
-        dev.axes, rests.c_str(), dev.buttons, dev.hats, haptic ? ", force feedback" : "");
+    static constexpr const char* kRoles[] = { "", ", pedals", ", shifter", ", handbrake" };
+    Log("wheel: found %s (%04X:%04X, type %d): %d axes (at rest:%s), %d buttons, %d hats%s%s%s%s", dev.name.c_str(), vid, pid, int(type),
+        dev.axes, rests.c_str(), dev.buttons, dev.hats, haptic ? ", force feedback" : "", kRoles[int(role)],
+        aux || dev.model ? ", known as " : "", aux ? aux->name : dev.model ? dev.model->name : "");
     d.devices.push_back(dev);
     const int index = int(d.devices.size()) - 1;
-    // The wheel: the first with force feedback or SDL's wheel type; any other is the pedals.
-    if (d.wheel < 0 && (haptic || wheelType))
+    // The wheel: the first with force feedback or SDL's wheel type that isn't known as something else (haptic pedals);
+    // a known shifter or handbrake is that; any other is the pedals.
+    if (d.wheel < 0 && (haptic || wheelType) && role == wheel_devices::Role::Unknown)
     {
         d.wheel = index;
         OpenHaptic(d);
     }
-    else if (d.pedals < 0)
-        d.pedals = index;
+    else if (role == wheel_devices::Role::Shifter)
+    {
+        if (d.shifter < 0)
+            d.shifter = index;
+    }
+    else if (role == wheel_devices::Role::Handbrake)
+    {
+        if (d.handbrake < 0)
+            d.handbrake = index;
+    }
+    else if (dev.axes >= 2)
+    {
+        // The pedals the unbound throttle and brake read: separate devices each on their own USB port (a button
+        // box, the pedals, a shifter...) come in any order, so a device known or named as pedals, or SDL's pedals
+        // type, takes over from one that's only a guess. A device without axes (a button box) is never the pedals.
+        const bool sure = role == wheel_devices::Role::Pedals || pedalType;
+        auto isSure = [&](const Device& p) { return p.role == wheel_devices::Role::Pedals || SDL_GetJoystickType(p.joystick) == SDL_JOYSTICK_TYPE_THROTTLE; };
+        if (d.pedals < 0 || (sure && !isSure(d.devices[d.pedals])))
+            d.pedals = index;
+    }
     if (d.wheel >= 0)
     {
         Axis gas, brake;
@@ -563,6 +656,8 @@ void Removed(Driver& d, SDL_JoystickID id)
             auto fix = [&](int& which) { which = which == int(i) ? -1 : which > int(i) ? which - 1 : which; };
             fix(d.wheel);
             fix(d.pedals);
+            fix(d.shifter);
+            fix(d.handbrake);
             break;
         }
     g_present = d.wheel >= 0;
@@ -574,6 +669,25 @@ bool Focused()
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     return pid == GetCurrentProcessId();
+}
+
+// No effect is sent as endless (SDL_HAPTIC_INFINITY). SDL's DirectInput backend turns a length in ms into
+// microseconds in 32 bits, so "endless" overflows to about 71 minutes, which wheels don't hold: they end the effect
+// some seconds after it starts, and the force is gone until something restarts it. No length survives the x1000 as
+// DirectInput's own INFINITE. So each effect lasts kEffectMs and is started again every kRestartEvery while it should
+// play (a constant force restarted at the same level is seamless), which also stops the wheel within a second should
+// the game hang.
+constexpr Uint32 kEffectMs = 1000;
+constexpr auto kRestartEvery = milliseconds(400);
+// Starts the effect, or starts it again once kRestartEvery has passed; whether it plays.
+bool KeepPlaying(SDL_Haptic* haptic, int id, bool& running, steady_clock::time_point& started)
+{
+    const auto now = steady_clock::now();
+    if (running && now - started < kRestartEvery)
+        return true;
+    if ((running = SDL_RunHapticEffect(haptic, id, 1)))
+        started = now;
+    return running;
 }
 
 // The game's rumble as two sine vibrations on the steering axis: the low motor's slow and heavy, the high
@@ -602,7 +716,7 @@ void ApplyRumble(Driver& d)
         memset(&fx, 0, sizeof(fx));
         fx.type = SDL_HAPTIC_SINE;
         fx.periodic.direction.type = SDL_HAPTIC_STEERING_AXIS;
-        fx.periodic.length = SDL_HAPTIC_INFINITY;
+        fx.periodic.length = kEffectMs;
         fx.periodic.period = kRumblePeriodMs[m];
         fx.periodic.magnitude = Sint16(std::lround(std::min(level, 1.0f) * 32767.0f));
         if (id < 0)
@@ -618,8 +732,7 @@ void ApplyRumble(Driver& d)
         }
         else if (std::abs(fx.periodic.magnitude - d.rumbleSent[m].periodic.magnitude) >= 64 && SDL_UpdateHapticEffect(d.haptic, id, &fx))
             d.rumbleSent[m] = fx;
-        if (!d.rumbleRunning[m])
-            d.rumbleRunning[m] = SDL_RunHapticEffect(d.haptic, id, SDL_HAPTIC_INFINITY);
+        KeepPlaying(d.haptic, id, d.rumbleRunning[m], d.rumbleStarted[m]);
     }
 }
 
@@ -651,7 +764,7 @@ void Apply(Driver& d, uint32_t block, float dt)
             d.steering += (target - d.steering) * std::min(1.0f, dt / kSmoothSeconds);
             fx.type = SDL_HAPTIC_CONSTANT;
             fx.constant.direction.type = SDL_HAPTIC_STEERING_AXIS;
-            fx.constant.length = SDL_HAPTIC_INFINITY;
+            fx.constant.length = kEffectMs;
             fx.constant.level = Sint16(std::lround(kConstantToSdl * d.reverse * d.steering * 32767.0f));
             play = d.game.Active(block);
             // Not resent for the last few units of easing.
@@ -663,7 +776,7 @@ void Apply(Driver& d, uint32_t block, float dt)
             const wheel::Condition c = wheel::ConditionOf(e, scale);
             fx.type = condition;
             fx.condition.direction.type = SDL_HAPTIC_STEERING_AXIS;
-            fx.condition.length = SDL_HAPTIC_INFINITY;
+            fx.condition.length = kEffectMs;
             fx.condition.right_sat[0] = Uint16(std::lround(c.rightSat * 65535.0f));
             fx.condition.left_sat[0] = Uint16(std::lround(c.leftSat * 65535.0f));
             fx.condition.right_coeff[0] = Sint16(std::lround(c.rightCoeff * 32767.0f));
@@ -702,8 +815,7 @@ void Apply(Driver& d, uint32_t block, float dt)
     }
     else if (memcmp(&fx, &d.sent[i], sizeof(fx)) != 0 && SDL_UpdateHapticEffect(d.haptic, id, &fx))
         d.sent[i] = fx;
-    if (!d.running[i])
-        d.running[i] = SDL_RunHapticEffect(d.haptic, id, SDL_HAPTIC_INFINITY);
+    KeepPlaying(d.haptic, id, d.running[i], d.started[i]);
 }
 
 // Controllers XInput doesn't see, through SDL's gamepad mapping (GamepadRead).
@@ -871,6 +983,7 @@ void Thread()
     if (!SDL_Init(SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC | SDL_INIT_GAMEPAD))
     {
         Log("wheel: SDL did not start: %s", SDL_GetError());
+        FirstPassDone();
         return;
     }
     Log("wheel: SDL %d.%d.%d, looking for wheels", SDL_VERSIONNUM_MAJOR(SDL_GetVersion()), SDL_VERSIONNUM_MINOR(SDL_GetVersion()),
@@ -902,9 +1015,17 @@ void Thread()
                 RecordWheel(nullptr, false);
             }
             ReadInput(d);
+            {
+                std::lock_guard inbox(g_inbox.mutex);
+                g_inbox.input = d.input;
+            }
             ReadPads();
+            if (first)
+                FirstPassDone();
+            TakeInbox(d);
             if (d.haptic)
             {
+                const auto hapticStart = steady_clock::now();
                 // The game also turns driving off and back on within a fraction of a millisecond every
                 // frame for a few seconds after a race loads; only an off that lasts counts.
                 const bool driving = d.driving || now - d.stoppedDriving < kDrivingOffAfter;
@@ -914,6 +1035,13 @@ void Thread()
                 for (uint32_t b = 1; b <= wheel::kMaxBlocks; b++)
                     Apply(d, b, dt);
                 ApplyRumble(d);
+                // A pass's calls to the wheel normally take well under a millisecond; a slow one is the driver.
+                if (const float ms = duration<float, std::milli>(steady_clock::now() - hapticStart).count(); ms > 50.0f)
+                {
+                    static int slow = 0;
+                    if (slow++ < 20)
+                        Log("wheel: the wheel's driver took %.0f ms to take this pass's force feedback", ms);
+                }
             }
         }
         std::this_thread::sleep_until(now + milliseconds(2));
@@ -927,6 +1055,15 @@ void WheelStart()
         return;
     std::fill(std::begin(g_wheel.fx), std::end(g_wheel.fx), -1);
     std::thread(Thread).detach();
+    // Before the game starts: it asks whether player 1 has a wheel once, early (about 0.25 s after this
+    // without the wait, before SDL had found a DirectInput wheel), and drives a pad's steering and no force
+    // feedback for good when it hears no. At most 3 s, should a driver hang SDL's start.
+    const auto start = steady_clock::now();
+    std::unique_lock lock(g_firstPassMutex);
+    if (g_firstPassDone.wait_for(lock, seconds(3), [] { return g_firstPass; }))
+        Log("wheel: devices found in %.0f ms, before the game starts", duration<float, std::milli>(steady_clock::now() - start).count());
+    else
+        Log("wheel: SDL took over 3 s to list the devices; the game starts without waiting (a wheel found later is a pad to it)");
 }
 
 void WheelStop()
@@ -946,8 +1083,8 @@ WheelInput WheelRead()
 {
     if (!g_present)
         return {};
-    std::lock_guard lock(g_wheel.mutex);
-    return g_wheel.input;
+    std::lock_guard lock(g_inbox.mutex);
+    return g_inbox.input;
 }
 
 bool WheelHasForceFeedback()
@@ -957,44 +1094,44 @@ bool WheelHasForceFeedback()
 
 void WheelFfDefine(const wheel::Effect& e)
 {
-    std::lock_guard lock(g_wheel.mutex);
-    g_wheel.game.Define(e);
+    std::lock_guard lock(g_inbox.mutex);
+    g_inbox.game.Define(e);
     if (e.type == wheel::kConstant)
-        g_wheel.updated = steady_clock::now();
+        g_inbox.updated = steady_clock::now();
 }
 
 void WheelFfRumble(uint16_t low, uint16_t high)
 {
-    std::lock_guard lock(g_wheel.mutex);
-    g_wheel.rumbleLow = low / 65535.0f;
-    g_wheel.rumbleHigh = high / 65535.0f;
-    g_wheel.rumbled = steady_clock::now();
+    std::lock_guard lock(g_inbox.mutex);
+    g_inbox.rumbleLow = low / 65535.0f;
+    g_inbox.rumbleHigh = high / 65535.0f;
+    g_inbox.rumbled = steady_clock::now();
 }
 
 void WheelFfOperate(uint32_t block, uint32_t op)
 {
-    std::lock_guard lock(g_wheel.mutex);
-    g_wheel.game.Operate(block, op);
+    std::lock_guard lock(g_inbox.mutex);
+    g_inbox.game.Operate(block, op);
 }
 
 void WheelFfControl(uint32_t command)
 {
-    std::lock_guard lock(g_wheel.mutex);
-    g_wheel.game.Control(command);
+    std::lock_guard lock(g_inbox.mutex);
+    g_inbox.game.Control(command);
 }
 
 void WheelSetDriving(bool driving)
 {
-    std::lock_guard lock(g_wheel.mutex);
-    if (g_wheel.driving && !driving)
-        g_wheel.stoppedDriving = steady_clock::now();
-    g_wheel.driving = driving;
+    std::lock_guard lock(g_inbox.mutex);
+    if (g_inbox.driving && !driving)
+        g_inbox.stoppedDriving = steady_clock::now();
+    g_inbox.driving = driving;
 }
 
 void WheelFfDeviceGain(uint32_t gain)
 {
-    std::lock_guard lock(g_wheel.mutex);
-    g_wheel.game.SetDeviceGain(gain);
+    std::lock_guard lock(g_inbox.mutex);
+    g_inbox.game.SetDeviceGain(gain);
 }
 
 GamepadInput GamepadRead(uint32_t index)
