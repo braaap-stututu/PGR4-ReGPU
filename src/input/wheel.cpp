@@ -41,6 +41,7 @@
 #include "log.h"
 #include "settings.h"
 #include "kernel/runtime.h"
+#include "physics/ffb_settings.h"
 #include "input/wheel_devices.h"
 
 namespace
@@ -145,6 +146,19 @@ struct Driver
     bool rumbleRunning[2] = {};
     steady_clock::time_point rumbleStarted[2];
     steady_clock::time_point stoppedDriving; // when it last went off
+    // Force feedback from the handling (WheelPhysicsUpdate): the last step's layers, the eased level played, the
+    // wheel's position and smoothed speed (full range per second) for damping, and the SDL effect.
+    WheelPhysicsForce physics;
+    steady_clock::time_point physicsAt;
+    float physicsLevel = 0, wheelPos = 0, wheelSpeed = 0, scrubLevel = 0, scrubPhase = 0;
+    // The engine's feel: the redline buzz's level and phase, the limiter's jolt phase, and the gear jolt in progress.
+    float revLevel = 0, revPhase = 0, limiterPhase = 0, shiftTime = 1, shiftSign = 1;
+    uint32_t shiftsSeen = 0;
+    bool wheelPosKnown = false;
+    int physicsFx = -1;
+    SDL_HapticEffect physicsSent;
+    bool physicsRunning = false;
+    steady_clock::time_point physicsStarted;
 
     // From the settings when the thread starts.
     float strength = 0.5f, spring = 0.5f, reverse = 1, steerScale = 1;
@@ -160,9 +174,10 @@ struct Inbox
 {
     std::mutex mutex;
     wheel::State game;
-    steady_clock::time_point updated, rumbled, stoppedDriving;
+    steady_clock::time_point updated, rumbled, physicsAt, stoppedDriving;
     float rumbleLow = 0, rumbleHigh = 0;
     bool driving = true;
+    WheelPhysicsForce physics;
     WheelInput input; // the other way: the wheel thread's latest reading
 };
 Inbox g_inbox;
@@ -172,10 +187,11 @@ void TakeInbox(Driver& d)
 {
     std::lock_guard lock(g_inbox.mutex);
     d.game = g_inbox.game;
-    d.updated = g_inbox.updated, d.rumbled = g_inbox.rumbled;
+    d.updated = g_inbox.updated, d.rumbled = g_inbox.rumbled, d.physicsAt = g_inbox.physicsAt;
     d.stoppedDriving = g_inbox.stoppedDriving;
     d.rumbleLow = g_inbox.rumbleLow, d.rumbleHigh = g_inbox.rumbleHigh;
     d.driving = g_inbox.driving;
+    d.physics = g_inbox.physics;
 }
 
 // The first pass over the devices already plugged in, which WheelStart waits for: the game asks once, at start,
@@ -286,9 +302,12 @@ void LogMoves(Device& dev)
 // for a pedal left on the default that reads as fully pressed at rest (a G29 whose rest was taken wrong).
 // Pad inputs without a binding keep the defaults (steering on the wheel's axis 0, the detected
 // pedals, the T598 or generic button layout). Read when the wheel thread starts.
-enum Target { kSteer, kThrottle, kBrake, kA, kB, kX, kY, kLB, kRB, kBack, kStart, kLS, kRS, kUp, kDown, kLeft, kRight, kTargets };
+// After the pad's inputs, those it doesn't have (hooks/driver_inputs.cpp): an analog clutch and handbrake, and an
+// H-shifter's gears (a button each; none held is neutral).
+enum Target { kSteer, kThrottle, kBrake, kA, kB, kX, kY, kLB, kRB, kBack, kStart, kLS, kRS, kUp, kDown, kLeft, kRight,
+    kClutch, kHandbrake, kGear1, kGear2, kGear3, kGear4, kGear5, kGear6, kGear7, kGearR, kTargets };
 constexpr const char* kTargetNames[kTargets] = { "steer", "throttle", "brake", "a", "b", "x", "y", "lb", "rb", "back", "start", "ls", "rs",
-    "up", "down", "left", "right" };
+    "up", "down", "left", "right", "clutch", "handbrake", "gear1", "gear2", "gear3", "gear4", "gear5", "gear6", "gear7", "gearr" };
 constexpr uint16_t kTargetButtons[kTargets] = { 0, 0, 0, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y,
     XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_START, XINPUT_GAMEPAD_LEFT_THUMB,
     XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT };
@@ -418,6 +437,91 @@ float Value(Driver& d, const Source& s, bool centred)
     return s.reverse ? 1.0f - pressed : pressed;
 }
 
+// A released pedal or lever: the axis has reported and rests at an end of its range.
+bool Released(const Device& dev, int axis)
+{
+    return axis >= 0 && axis < dev.axes && dev.restKnown[axis] && std::abs(dev.rest[axis]) > 30000;
+}
+
+uint8_t FromRest(const Device& dev, int axis)
+{
+    const int v = SDL_GetJoystickAxis(dev.joystick, axis);
+    return uint8_t(std::clamp(std::abs(v - dev.rest[axis]) * 255 / 65535, 0, 255));
+}
+
+// The inputs a pad doesn't have, from known devices while they're not bound (input/wheel_devices.h): the clutch pedal
+// of a known pedal set or wheel, a handbrake's lever, a known shifter's gears (and its sequential mode on the
+// bumpers), or the Logitech Driving Force Shifter on a G29, G920 or G923.
+void KnownExtras(Driver& d, WheelInput& in)
+{
+    static bool loggedClutch = false, loggedHandbrake = false, loggedShifter = false;
+    const Device *w = Of(d, 'w'), *p = Of(d, 'p');
+    const Device* clutchDev = nullptr;
+    int clutch = -1;
+    if (p && p->aux && p->aux->axes == p->axes && p->aux->clutch >= 0)
+        clutchDev = p, clutch = p->aux->clutch;
+    else if (!p && w && w->model && w->model->clutch >= 0)
+        clutchDev = w, clutch = w->model->clutch;
+    if (clutchDev && g_bindings[kClutch].empty() && Released(*clutchDev, clutch))
+    {
+        in.clutch = FromRest(*clutchDev, clutch), in.clutchBound = true;
+        if (!loggedClutch)
+            Log("wheel: clutch from %s axis %d (known)", clutchDev->name.c_str(), clutch), loggedClutch = true;
+    }
+    if (const Device* h = Of(d, 'h'); h && g_bindings[kHandbrake].empty())
+        for (int i = 0; i < h->axes; i++)
+            if (Released(*h, i))
+            {
+                in.handbrake = FromRest(*h, i), in.handbrakeBound = true;
+                if (!loggedHandbrake)
+                    Log("wheel: handbrake from %s axis %d", h->name.c_str(), i), loggedHandbrake = true;
+                break;
+            }
+    for (int t = kGear1; t <= kGearR; t++)
+        if (!g_bindings[t].empty())
+            return;
+    auto held = [](const Device& dev, int b) { return b >= 0 && b < dev.buttons && SDL_GetJoystickButton(dev.joystick, b); };
+    const Device* gearsDev = nullptr;
+    int first = -1, gears = 0, reverse = -1;
+    if (const Device* s = Of(d, 's'); s && s->aux && s->aux->firstGear >= 0)
+    {
+        gearsDev = s, first = s->aux->firstGear, gears = s->aux->gears, reverse = s->aux->reverse;
+        if (held(*s, s->aux->up))
+            in.buttons |= XINPUT_GAMEPAD_RIGHT_SHOULDER;
+        if (held(*s, s->aux->down))
+            in.buttons |= XINPUT_GAMEPAD_LEFT_SHOULDER;
+    }
+    else if (w && w->model && w->model->shifterReverse >= 0 && w->buttons > 17)
+        gearsDev = w, first = 12, gears = 6, reverse = w->model->shifterReverse;
+    if (!gearsDev)
+        return;
+    in.shifterBound = true;
+    for (int g = 0; g < gears && g < 7; g++)
+        if (held(*gearsDev, first + g))
+            in.shifterGear = int8_t(g + 1);
+    if (held(*gearsDev, reverse))
+        in.shifterGear = -1;
+    if (!loggedShifter)
+        Log("wheel: H-shifter on %s, gears from button %d, reverse %d", gearsDev->name.c_str(), first, reverse), loggedShifter = true;
+}
+
+// The steering's scale: the wheel's rotation onto the game's 270 degrees (wheel_rotation), or on a bike, with
+// bike_rotation set, that much of it (force feedback from the handling says when the player is on a bike).
+float SteerScale(const Driver& d)
+{
+    if (d.physics.bike && steady_clock::now() - d.physicsAt < kStaleAfter)
+        if (const float bikeRotation = FfbCurrentGains().bikeRotation; bikeRotation > 0)
+            return d.steerScale * 270.0f / bikeRotation;
+    return d.steerScale;
+}
+
+// Linear steering's scale (hooks/steering_linear.cpp): the wheel over car_rotation, or its whole range.
+float LinearScale(const Driver& d)
+{
+    const float carRotation = FfbCurrentGains().carRotation;
+    return carRotation > 0 ? d.steerScale * 270.0f / carRotation : 1.0f;
+}
+
 void ReadInput(Driver& d)
 {
     for (Device& dev : d.devices)
@@ -430,8 +534,9 @@ void ReadInput(Driver& d)
     {
         const Device& w = d.devices[d.wheel];
         in.present = true;
-        const float steer = SDL_GetJoystickAxis(w.joystick, 0) / 32767.0f * d.steerScale;
+        const float axis = SDL_GetJoystickAxis(w.joystick, 0) / 32767.0f, steer = axis * SteerScale(d);
         in.steer = int16_t(std::lround(std::clamp(steer, -1.0f, 1.0f) * 32767.0f));
+        in.steerFull = int16_t(std::lround(std::clamp(axis * LinearScale(d), -1.0f, 1.0f) * 32767.0f));
         Axis gas, brake;
         PedalAxes(d, gas, brake);
         in.gas = Pedal(d, gas);
@@ -476,6 +581,7 @@ void ReadInput(Driver& d)
                 (hat & SDL_HAT_LEFT ? XINPUT_GAMEPAD_DPAD_LEFT : 0) | (hat & SDL_HAT_RIGHT ? XINPUT_GAMEPAD_DPAD_RIGHT : 0);
         }
     }
+    KnownExtras(d, in);
     // Bindings override the defaults, input by input.
     bool any = false;
     for (int t = 0; t < kTargets; t++)
@@ -489,7 +595,8 @@ void ReadInput(Driver& d)
             for (const Source& s : g_bindings[t])
                 if (s.kind == 'a')
                     v += Value(d, s, true);
-            in.steer = int16_t(std::lround(std::clamp(v * d.steerScale, -1.0f, 1.0f) * 32767.0f));
+            in.steer = int16_t(std::lround(std::clamp(v * SteerScale(d), -1.0f, 1.0f) * 32767.0f));
+            in.steerFull = int16_t(std::lround(std::clamp(v * LinearScale(d), -1.0f, 1.0f) * 32767.0f));
             continue;
         }
         for (const Source& s : g_bindings[t])
@@ -498,6 +605,16 @@ void ReadInput(Driver& d)
             in.gas = uint8_t(std::lround(v * 255.0f));
         else if (t == kBrake)
             in.brake = uint8_t(std::lround(v * 255.0f));
+        else if (t == kClutch)
+            in.clutch = uint8_t(std::lround(v * 255.0f)), in.clutchBound = true;
+        else if (t == kHandbrake)
+            in.handbrake = uint8_t(std::lround(v * 255.0f)), in.handbrakeBound = true;
+        else if (t >= kGear1 && t <= kGearR)
+        {
+            in.shifterBound = true;
+            if (v >= 0.5f)
+                in.shifterGear = int8_t(t == kGearR ? -1 : t - kGear1 + 1);
+        }
         else
             in.buttons = uint16_t((in.buttons & ~kTargetButtons[t]) | (v >= 0.5f ? kTargetButtons[t] : 0));
     }
@@ -517,9 +634,11 @@ void CloseHaptic(Driver& d)
     d.features = 0;
     std::fill(std::begin(d.fx), std::end(d.fx), -1);
     std::fill(std::begin(d.running), std::end(d.running), false);
-    // The rumble's effects belonged to the closed device too.
+    // The rumble's and the handling's effects belonged to the closed device too.
     std::fill(std::begin(d.rumbleFx), std::end(d.rumbleFx), -1);
     std::fill(std::begin(d.rumbleRunning), std::end(d.rumbleRunning), false);
+    d.physicsFx = -1;
+    d.physicsRunning = false;
     g_ff = false;
 }
 
@@ -699,9 +818,11 @@ void ApplyRumble(Driver& d)
 {
     if (!(d.features & SDL_HAPTIC_SINE))
         return;
+    // With force feedback from the handling, the rumble is a layer the player turns up (ffb_rumble, 0 by default).
+    const float layer = FfbPhysicsMode() ? FfbCurrentGains().rumble : 1.0f;
     for (int m = 0; m < 2; m++)
     {
-        const float level = (m ? d.rumbleHigh : d.rumbleLow) * kRumbleToForce * d.strength * d.fade;
+        const float level = (m ? d.rumbleHigh : d.rumbleLow) * kRumbleToForce * d.strength * d.fade * layer;
         int& id = d.rumbleFx[m];
         if (level < 0.005f)
         {
@@ -733,6 +854,167 @@ void ApplyRumble(Driver& d)
         else if (std::abs(fx.periodic.magnitude - d.rumbleSent[m].periodic.magnitude) >= 64 && SDL_UpdateHapticEffect(d.haptic, id, &fx))
             d.rumbleSent[m] = fx;
         KeepPlaying(d.haptic, id, d.rumbleRunning[m], d.rumbleStarted[m]);
+    }
+}
+
+// Force feedback from the handling (PGR4_FFB=physics): the physics step's layers eased over kPhysicsSmooth (they come
+// at 60 Hz; a step each 16.7 ms is felt on a direct drive wheel), plus what needs the wheel's own movement: damping
+// that rises with speed, and a centring spring that fades out by kSpringFadeSpeed (a parked car's tyres scrub, which
+// the aligning torque doesn't cover). The sum is softly limited near full force, scaled by the strength setting.
+// PGR4_FFB_DAMPING and PGR4_FFB_SPRING (percent) scale the two.
+constexpr float kPhysicsSmooth = 0.015f;
+constexpr float kDampLow = 0.02f, kDampHigh = 0.06f; // per (full range per second), at rest and from kDampSpeed
+constexpr float kDampSpeed = 30.0f;                  // m/s
+constexpr float kSpringLow = 0.4f, kSpringFadeSpeed = 4.2f; // 15 km/h
+constexpr float kWheelSpeedSmooth = 0.008f;
+constexpr float kScrubHz = 30.0f, kScrubAmplitude = 0.08f; // at full scrub (PGR4_FFB_SCRUB scales it)
+// The engine, all on this thread's clock (every 2 ms), so none of it depends on the game's frame rate:
+//   redline buzz  from kRevFrom of the redline, growing to kRevAmplitude at it, its pitch rising with the revs from
+//                 kRevHzLow to kRevHzHigh (PGR4_FFB_ENGINE scales it);
+//   limiter       on the rev limiter, the buzz at kLimiterAmplitude plus light jolts kLimiterHz times a second
+//                 (PGR4_FFB_LIMITER);
+//   gear jolt     a short kick each gear change, a push then a pull so it doesn't steer: kShiftAmplitude (downshifts
+//                 kShiftDownBoost stronger) over kShiftSeconds (PGR4_FFB_SHIFT).
+constexpr float kRevFrom = 0.85f, kRevAmplitude = 0.07f, kRevHzLow = 35.0f, kRevHzHigh = 65.0f;
+constexpr float kLimiterAmplitude = 0.11f, kLimiterHz = 12.0f, kLimiterJolt = 0.10f;
+constexpr float kShiftAmplitude = 0.22f, kShiftDownBoost = 1.25f, kShiftSeconds = 0.06f;
+constexpr float kBumpRamp = 4.0f, kBumpDamping = 0.05f; // degrees to full force; per (full range per second)
+void ApplyPhysics(Driver& d, float dt)
+{
+    if (!FfbPhysicsMode() || !(d.features & SDL_HAPTIC_CONSTANT) || d.wheel < 0 || dt <= 0)
+        return;
+    const FfbGains gains = FfbCurrentGains(); // physics/ffb_settings.h: settings.ini, live
+    const float dampGain = gains.damping, springGain = gains.spring;
+    // The wheel's position (-1 to 1 over its whole range) and speed.
+    const float pos = SDL_GetJoystickAxis(d.devices[d.wheel].joystick, 0) / 32767.0f;
+    if (d.wheelPosKnown)
+    {
+        const float raw = (pos - d.wheelPos) / dt;
+        d.wheelSpeed += (raw - d.wheelSpeed) * std::min(1.0f, dt / kWheelSpeedSmooth);
+    }
+    d.wheelPos = pos, d.wheelPosKnown = true;
+
+    const WheelPhysicsForce& p = d.physics;
+    const float live = steady_clock::now() - d.physicsAt < kStaleAfter ? 1.0f : 0.0f;
+    // Not in control (the AI drives after the finish): no handling, only the centring spring and light damping.
+    const float target = p.control ? (p.aligning + p.oversteer + p.follow + p.texture + p.impact) * live : 0.0f;
+    d.physicsLevel += (target - d.physicsLevel) * std::min(1.0f, dt / kPhysicsSmooth);
+    // Scrub: a kScrubHz vibration on top, eased in and out like the rest.
+    d.scrubLevel += ((p.control ? p.scrub * live : 0.0f) - d.scrubLevel) * std::min(1.0f, dt / kPhysicsSmooth);
+    d.scrubPhase = std::fmod(d.scrubPhase + dt * kScrubHz, 1.0f);
+    const float scrub = std::sin(d.scrubPhase * 6.2831853f) * d.scrubLevel * kScrubAmplitude;
+    const float speedShare = p.control ? std::min(1.0f, p.speed / kDampSpeed) : 0.0f;
+    const float damping = -(kDampLow + (kDampHigh - kDampLow) * speedShare) * d.wheelSpeed * dampGain;
+    const float springShare = p.control ? std::max(0.0f, 1.0f - p.speed / kSpringFadeSpeed) : 1.0f;
+    const float spring = -(kSpringLow * springShare + (p.control ? p.centring : 0.0f)) * pos * springGain * live;
+    // The engine.
+    const float engineGain = gains.engine, limiterGain = gains.limiter, shiftGain = gains.shift;
+    const bool engineLive = p.control && live > 0;
+    const float revShare = engineLive ? std::clamp((p.revs - kRevFrom) / (1.0f - kRevFrom), 0.0f, 1.0f) : 0.0f;
+    const float revTarget = p.limiter && engineLive ? kLimiterAmplitude * limiterGain : revShare * revShare * kRevAmplitude * engineGain;
+    d.revLevel += (revTarget - d.revLevel) * std::min(1.0f, dt / kPhysicsSmooth);
+    const float revHz = kRevHzLow + (kRevHzHigh - kRevHzLow) * std::clamp(p.revs, 0.0f, 1.0f);
+    d.revPhase = std::fmod(d.revPhase + dt * revHz, 1.0f);
+    float engine = std::sin(d.revPhase * 6.2831853f) * d.revLevel;
+    if (p.limiter && engineLive) // light jolts: the first quarter of each limiter cycle, one way then the other
+    {
+        d.limiterPhase = std::fmod(d.limiterPhase + dt * kLimiterHz, 2.0f);
+        const float cycle = std::fmod(d.limiterPhase, 1.0f);
+        if (cycle < 0.25f)
+            engine += (d.limiterPhase < 1.0f ? 1.0f : -1.0f) * kLimiterJolt * limiterGain;
+    }
+    if (p.shifts != d.shiftsSeen) // a gear change: start a jolt
+    {
+        if (engineLive && d.shiftsSeen != 0)
+            d.shiftTime = 0, d.shiftSign = -d.shiftSign;
+        d.shiftsSeen = p.shifts;
+    }
+    if (d.shiftTime < kShiftSeconds)
+    {
+        const float half = kShiftSeconds * 0.5f;
+        const float amplitude = kShiftAmplitude * (p.shiftDown ? kShiftDownBoost : 1.0f) * shiftGain;
+        engine += (d.shiftTime < half ? 1.0f : -1.0f) * d.shiftSign * amplitude;
+        d.shiftTime += dt;
+    }
+    float total = d.physicsLevel + damping + spring + scrub + engine;
+    // Soft limit: linear to 0.9, then easing towards 1.
+    if (std::fabs(total) > 0.9f)
+        total = std::copysign(0.9f + 0.1f * std::tanh((std::fabs(total) - 0.9f) / 0.1f), total);
+    // A bump stop where the steering ends, when the wheel turns further: cars at 270 degrees with the game's steering
+    // (where it reaches full input) or car_rotation with linear steering (none at 0, the whole wheel); bikes at
+    // bike_rotation, else as cars. Full force kBumpRamp degrees past it, with damping so it doesn't bounce. Added after
+    // the strength setting (ffb_bumpstop is a share of the wheel's full force), so the stop holds even with the force
+    // feedback turned down.
+    float bump = 0;
+    const float range = d.steerScale * 270.0f; // the wheel's rotation, degrees
+    const float stop = p.bike ? (gains.bikeRotation > 0 ? gains.bikeRotation : 270.0f)
+                              : FfbSettingSteerLinear() ? gains.carRotation : 270.0f;
+    if (live > 0 && stop > 0 && stop < range - 1.0f)
+    {
+        const float past = (std::fabs(pos) - stop / range) * range * 0.5f; // degrees past the stop
+        if (past > 0)
+            bump = -std::copysign(std::min(1.0f, past / kBumpRamp), pos) * gains.bumpstop - kBumpDamping * d.wheelSpeed;
+    }
+    const float level = std::clamp(total * d.strength * d.fade + bump * d.fade, -1.0f, 1.0f);
+
+    SDL_HapticEffect fx;
+    memset(&fx, 0, sizeof(fx));
+    fx.type = SDL_HAPTIC_CONSTANT;
+    fx.constant.direction.type = SDL_HAPTIC_STEERING_AXIS;
+    fx.constant.length = kEffectMs;
+    fx.constant.level = Sint16(std::lround(std::clamp(kConstantToSdl * d.reverse * level, -1.0f, 1.0f) * 32767.0f));
+    int& id = d.physicsFx;
+    static int warned = 0;
+    static uint32_t updates = 0, updateFails = 0;
+    if (id < 0)
+    {
+        if ((id = SDL_CreateHapticEffect(d.haptic, &fx)) < 0)
+        {
+            if (warned++ < 10)
+                Log("wheel: the handling's force was refused: %s", SDL_GetError());
+            return;
+        }
+        Log("wheel: the handling's force is SDL effect %d", id);
+        d.physicsSent = fx;
+    }
+    // Sent when it has moved enough to feel (a direct drive wheel's driver needn't take 500 updates a second of
+    // damping noise), or at once when it goes to zero.
+    else if (std::abs(fx.constant.level - d.physicsSent.constant.level) >= 16 || (fx.constant.level == 0 && d.physicsSent.constant.level != 0))
+    {
+        updates++;
+        if (SDL_UpdateHapticEffect(d.haptic, id, &fx))
+            d.physicsSent = fx;
+        else if (updateFails++ < 10)
+            Log("wheel: the handling's force could not be updated: %s", SDL_GetError());
+    }
+    // Played only while the forces are faded in, restarted every kRestartEvery (KeepPlaying): a restart also covers
+    // DirectInput stopping effects when the device is acquired again (the game's window taking focus or changing mode).
+    if (d.fade <= 0.0f)
+    {
+        if (d.physicsRunning)
+        {
+            SDL_StopHapticEffect(d.haptic, id);
+            d.physicsRunning = false;
+        }
+        return;
+    }
+    const bool wasRunning = d.physicsRunning;
+    if (!KeepPlaying(d.haptic, id, d.physicsRunning, d.physicsStarted))
+    {
+        if (warned++ < 10)
+            Log("wheel: the handling's force could not be started (another program holding the wheel?): %s", SDL_GetError());
+    }
+    else if (!wasRunning)
+        Log("wheel: the handling's force started");
+    // Every 2 s: what is being played, to tell a silent wheel from a silent model.
+    static auto lastLog = steady_clock::now();
+    if (const auto now = steady_clock::now(); now - lastLog >= seconds(2))
+    {
+        lastLog = now;
+        Log("wheel: handling force %+.2f (model %+.2f, damping %+.2f, spring %+.2f) x strength %.2f x fade %.2f -> SDL %d, %s, %u updates",
+            level, d.physicsLevel, damping, spring, d.strength, d.fade, d.physicsSent.constant.level, d.physicsRunning ? "running" : "NOT running",
+            updates);
+        updates = 0;
     }
 }
 
@@ -786,6 +1068,8 @@ void Apply(Driver& d, uint32_t block, float dt)
             play = d.game.Active(block) && wheel::Felt(c);
         }
     }
+    if (FfbPhysicsMode()) // the handling's force instead (ApplyPhysics)
+        play = false;
     int& id = d.fx[i];
     if (!play)
     {
@@ -1030,11 +1314,13 @@ void Thread()
                 // frame for a few seconds after a race loads; only an off that lasts counts.
                 const bool driving = d.driving || now - d.stoppedDriving < kDrivingOffAfter;
                 // Live while the game updates its steering force (FM2) or its rumble (PGR4).
-                const bool live = driving && Focused() && (now - d.updated < kStaleAfter || now - d.rumbled < kStaleAfter);
+                const bool live = driving && Focused() &&
+                    (now - d.updated < kStaleAfter || now - d.rumbled < kStaleAfter || now - d.physicsAt < kStaleAfter);
                 d.fade = live ? std::min(1.0f, d.fade + dt / kFadeInSeconds) : std::max(0.0f, d.fade - dt / kFadeOutSeconds);
                 for (uint32_t b = 1; b <= wheel::kMaxBlocks; b++)
                     Apply(d, b, dt);
                 ApplyRumble(d);
+                ApplyPhysics(d, dt);
                 // A pass's calls to the wheel normally take well under a millisecond; a slow one is the driver.
                 if (const float ms = duration<float, std::milli>(steady_clock::now() - hapticStart).count(); ms > 50.0f)
                 {
@@ -1106,6 +1392,13 @@ void WheelFfRumble(uint16_t low, uint16_t high)
     g_inbox.rumbleLow = low / 65535.0f;
     g_inbox.rumbleHigh = high / 65535.0f;
     g_inbox.rumbled = steady_clock::now();
+}
+
+void WheelPhysicsUpdate(const WheelPhysicsForce& force)
+{
+    std::lock_guard lock(g_inbox.mutex);
+    g_inbox.physics = force;
+    g_inbox.physicsAt = steady_clock::now();
 }
 
 void WheelFfOperate(uint32_t block, uint32_t op)
